@@ -7,7 +7,7 @@
 set -euo pipefail
 
 APP_NAME="Easy Minecraft Server Installer"
-APP_VERSION="1.5"
+APP_VERSION="1.6"
 
 VERSIONS=(
   26.3 26.2 26.1.2 26.1.1 26.1
@@ -25,6 +25,11 @@ NEOFORGE_MAVEN="https://maven.neoforged.net/releases/net/neoforged"
 ADOPTIUM_ASSETS_URL="https://api.adoptium.net/v3/assets/latest"
 EULA_URL="https://www.minecraft.net/eula"
 CURL_HTTPS=(--proto '=https' --proto-redir '=https')
+if [[ -t 2 ]]; then
+  CURL_PROGRESS=(--progress-bar)
+else
+  CURL_PROGRESS=(-sS)
+fi
 
 if [[ -t 1 ]]; then
   C_RESET=$'\033[0m'
@@ -58,6 +63,9 @@ JAVA_REQUIRED=""
 MC_META=""
 SERVER_DIR=""
 EULA_ACCEPTED=0
+ASSUME_YES=0
+NON_INTERACTIVE=0
+ACCEPT_JDK=0
 
 JAVA_MODE="system"
 JAVA_BIN="java"
@@ -120,7 +128,7 @@ cancel() {
 
 require_https() {
   local url=$1
-  [[ "${url,,}" == https://* ]] || cancel "Refusing non-HTTPS URL: $url"
+  [[ "${url,,}" == https://* ]] || die "Refusing non-HTTPS URL: $url"
 }
 
 section() {
@@ -141,16 +149,38 @@ usage() {
   printf '%s v%s\n\n' "$APP_NAME" "$APP_VERSION"
   printf '%s\n' \
     'Usage:' \
-    '  ./install-server.sh          Create a server interactively' \
-    '  ./install-server.sh --help   Show this help and exit' \
+    '  ./install-server.sh                 Create a server interactively' \
+    '  ./install-server.sh [OPTIONS]       Create a server from arguments' \
+    '  ./install-server.sh --help          Show this help and exit' \
     '' \
     'What it does:' \
     '  Asks for a server name, Minecraft version, mod loader, and memory.' \
     '  Downloads official files and creates a ready-to-run server folder.' \
-    '  On Linux, asks for EULA acceptance and writes a log in the server folder.' \
+    '  The server folder is created in the current directory.' \
+    '  Asks for EULA acceptance and writes a log in the server folder.' \
+    '  Supplied options skip the matching prompts.' \
     '' \
     'Options:' \
-    '  -h, --help   Show this help and exit without changing anything.' \
+    '  -h, --help             Show this help and exit' \
+    '  --name NAME            Server and folder name' \
+    '  --version VERSION      Minecraft version (e.g. 1.21.11)' \
+    '  --modloader LOADER     vanilla, fabric, forge, or neoforge' \
+    '  --memory GB            Maximum Java memory in GB' \
+    '  --accept-eula          Accept the Minecraft EULA without prompting' \
+    '  --accept-jdk           Allow a local Temurin JDK download without prompting' \
+    '  -y, --yes              Auto-confirm creation and local JDK download' \
+    '  --non-interactive      Never prompt; require all four install options' \
+    '                         and --accept-eula. Use --accept-jdk or --yes' \
+    '                         if a local JDK download is needed.' \
+    '' \
+    '  Options also accept --option=value. Aliases: --loader, --ram.' \
+    '  Non-interactive mode is automatic when stdin is not a terminal, or' \
+    '  when --name, --version, --modloader, --memory, and --accept-eula are set.' \
+    '' \
+    'Examples:' \
+    '  ./install-server.sh' \
+    '  ./install-server.sh --name my-server --version 1.21.11 \' \
+    '    --modloader vanilla --memory 4 --accept-eula --yes' \
     '' \
     'Linux requirements:' \
     '  bash, curl, tar, a non-root user, and HTTPS access.' \
@@ -168,23 +198,159 @@ usage() {
     '  Forge/NeoForge also create their own installer logs.'
 }
 
-case "${1:-}" in
-  -h|--help)
-    usage
-    exit 0
-    ;;
-  "")
-    ;;
-  *)
-    die "Unknown option: $1 (use --help)"
-    ;;
-esac
+normalize_loader() {
+  case "${LOADER,,}" in
+    "") ;;
+    1|vanilla) LOADER="vanilla" ;;
+    2|fabric) LOADER="fabric" ;;
+    3|forge) LOADER="forge" ;;
+    4|neoforge|neo-forge) LOADER="neoforge" ;;
+    *) die "Invalid mod loader: $LOADER (use vanilla, fabric, forge, or neoforge)." ;;
+  esac
+}
+
+validate_provided_args() {
+  if [[ -n "$NAME" ]]; then
+    [[ "$NAME" != "." && "$NAME" != ".." ]] || die "Invalid name: $NAME."
+    [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] \
+      || die "Invalid name: $NAME. Use only letters, digits, '.', '_' and '-'."
+    [[ ! -e "./$NAME" ]] || die "Folder './$NAME' already exists."
+    SERVER_DIR="$PWD/$NAME"
+  fi
+
+  if [[ -n "$VERSION" ]]; then
+    local v found=0
+    for v in "${VERSIONS[@]}"; do
+      if [[ "$v" == "$VERSION" ]]; then
+        found=1
+        break
+      fi
+    done
+    (( found )) || die "Invalid version: $VERSION. Use --help or run interactively for the list."
+  fi
+
+  normalize_loader
+
+  if [[ -n "$RAM_GB" ]]; then
+    [[ "$RAM_GB" =~ ^[1-9][0-9]*$ ]] \
+      || die "Invalid memory: $RAM_GB. Use a whole number of GB (1 or more)."
+  fi
+}
+
+validate_non_interactive() {
+  (( NON_INTERACTIVE )) || return 0
+  [[ -n "$NAME" ]] || die "Missing --name in non-interactive mode."
+  [[ -n "$VERSION" ]] || die "Missing --version in non-interactive mode."
+  [[ -n "$LOADER" ]] || die "Missing --modloader in non-interactive mode."
+  [[ -n "$RAM_GB" ]] || die "Missing --memory in non-interactive mode."
+  (( EULA_ACCEPTED == 1 )) || die "EULA not accepted; add --accept-eula in non-interactive mode."
+}
+
+parse_args() {
+  while (($#)); do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -y|--yes)
+        ASSUME_YES=1
+        shift
+        ;;
+      --non-interactive)
+        NON_INTERACTIVE=1
+        shift
+        ;;
+      --accept-eula|--eula)
+        EULA_ACCEPTED=1
+        shift
+        ;;
+      --accept-jdk|--download-jdk)
+        ACCEPT_JDK=1
+        shift
+        ;;
+      --name|--server-name)
+        if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+          die "Missing value for $1."
+        fi
+        NAME=$2
+        shift 2
+        ;;
+      --name=*)
+        NAME=${1#*=}
+        [[ -n "$NAME" ]] || die "Missing value for --name."
+        shift
+        ;;
+      --version|--mc-version)
+        if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+          die "Missing value for $1."
+        fi
+        VERSION=$2
+        shift 2
+        ;;
+      --version=*)
+        VERSION=${1#*=}
+        [[ -n "$VERSION" ]] || die "Missing value for --version."
+        shift
+        ;;
+      --modloader|--loader)
+        if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+          die "Missing value for $1."
+        fi
+        LOADER=$2
+        shift 2
+        ;;
+      --modloader=*|--loader=*)
+        LOADER=${1#*=}
+        [[ -n "$LOADER" ]] || die "Missing value for --modloader."
+        shift
+        ;;
+      --memory|--ram)
+        if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+          die "Missing value for $1."
+        fi
+        RAM_GB=$2
+        shift 2
+        ;;
+      --memory=*|--ram=*)
+        RAM_GB=${1#*=}
+        [[ -n "$RAM_GB" ]] || die "Missing value for --memory."
+        shift
+        ;;
+      --)
+        shift
+        (($# == 0)) || die "Unexpected argument: $1 (use --help)"
+        break
+        ;;
+      -*)
+        die "Unknown option: $1 (use --help)"
+        ;;
+      *)
+        die "Unexpected argument: $1 (use --help)"
+        ;;
+    esac
+  done
+}
+
+parse_args "$@"
+if [[ ! -t 0 ]]; then
+  NON_INTERACTIVE=1
+fi
+if [[ -n "$NAME" && -n "$VERSION" && -n "$LOADER" && -n "$RAM_GB" ]] \
+  && (( EULA_ACCEPTED == 1 )); then
+  NON_INTERACTIVE=1
+fi
+validate_provided_args
+validate_non_interactive
 
 if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
   die "Do not run this installer as root."
 fi
 
 log_line "Starting $APP_NAME v$APP_VERSION"
+if (( NON_INTERACTIVE )); then
+  log_line "Mode: non-interactive"
+fi
 log_line "Working directory: $PWD"
 log_line "Script: $0"
 
@@ -439,6 +605,13 @@ show_versions() {
 }
 
 ask_name() {
+  if [[ -n "$NAME" ]]; then
+    SERVER_DIR="$PWD/$NAME"
+    return
+  fi
+  if (( NON_INTERACTIVE )); then
+    die "Missing --name in non-interactive mode."
+  fi
   local name
   while :; do
     printf 'Server name %s(folder name)%s: ' "$C_DIM" "$C_RESET"
@@ -461,6 +634,13 @@ ask_name() {
 }
 
 ask_version() {
+  if [[ -n "$VERSION" ]]; then
+    ok "Selected version: $VERSION"
+    return
+  fi
+  if (( NON_INTERACTIVE )); then
+    die "Missing --version in non-interactive mode."
+  fi
   section "Game version"
   log "Available versions (snapshots excluded):"
   show_versions
@@ -479,6 +659,13 @@ ask_version() {
 }
 
 ask_loader() {
+  if [[ -n "$LOADER" ]]; then
+    ok "Selected mod loader: $LOADER"
+    return
+  fi
+  if (( NON_INTERACTIVE )); then
+    die "Missing --modloader in non-interactive mode."
+  fi
   section "Mod loader"
   printf '  %s1%s vanilla   %sofficial server%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
   printf '  %s2%s fabric    %slightweight mods%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -501,6 +688,13 @@ ask_loader() {
 }
 
 ask_memory() {
+  if [[ -n "$RAM_GB" ]]; then
+    ok "Maximum memory: ${RAM_GB} GB"
+    return
+  fi
+  if (( NON_INTERACTIVE )); then
+    die "Missing --memory in non-interactive mode."
+  fi
   section "Memory"
   local value
   while :; do
@@ -632,7 +826,7 @@ detect_system_java() {
 
 assess_java() {
   section "Java"
-  [[ -n "$JAVA_REQUIRED" ]] || JAVA_REQUIRED=8
+  [[ -n "$JAVA_REQUIRED" ]] || JAVA_REQUIRED=17
   JAVA_MODE="system"
   JAVA_BIN="java"
   JAVA_DETAIL=""
@@ -646,9 +840,6 @@ assess_java() {
   if (( have == 1 && SYS_JAVA_MAJOR >= JAVA_REQUIRED )); then
     JAVA_DETAIL="Java ${SYS_JAVA_MAJOR} (system)"
     ok "Java ${SYS_JAVA_MAJOR} detected (required: ${JAVA_REQUIRED}+)."
-    if (( JAVA_REQUIRED <= 8 && SYS_JAVA_MAJOR > 8 )); then
-      warn "Minecraft ${VERSION} may require Java ${JAVA_REQUIRED}; Java ${SYS_JAVA_MAJOR} might not work."
-    fi
     return
   fi
 
@@ -660,6 +851,16 @@ assess_java() {
 
   if ! JDK_FEATURE=$(next_jdk_feature "$JAVA_REQUIRED"); then
     die "No local JDK is available for Java ${JAVA_REQUIRED}+. Install it manually."
+  fi
+
+  if (( ACCEPT_JDK || ASSUME_YES )); then
+    JAVA_MODE="local"
+    JAVA_DETAIL="Temurin ${JDK_FEATURE} (local, to download)"
+    return
+  fi
+
+  if (( NON_INTERACTIVE )); then
+    die "Minecraft ${VERSION} requires Java ${JAVA_REQUIRED}+, but no suitable system Java was found. Install Java or use --accept-jdk/--yes."
   fi
 
   local answer
@@ -703,7 +904,7 @@ download_local_jdk() {
 
   archive="$SERVER_DIR/.jdk.tar.gz"
   log "Downloading ${filename} ($(( size / 1048576 )) MB)..."
-  curl "${CURL_HTTPS[@]}" -fL --retry 3 --progress-bar -o "$archive" "$link" || die "JDK download failed."
+  curl "${CURL_HTTPS[@]}" "${CURL_PROGRESS[@]}" -fL --retry 3 -o "$archive" "$link" || die "JDK download failed."
 
   actual=$(sha256_of "$archive") || die "No SHA-256 tool found (sha256sum, shasum, or openssl)."
   if [[ "$actual" != "$checksum" ]]; then
@@ -741,6 +942,9 @@ print_summary() {
 }
 
 confirm() {
+  if (( ASSUME_YES || NON_INTERACTIVE )); then
+    return 0
+  fi
   local answer
   printf 'Create this server? %s[y/N]%s ' "$C_DIM" "$C_RESET"
   IFS= read -r answer || die "Input interrupted."
@@ -751,6 +955,12 @@ confirm() {
 }
 
 accept_eula() {
+  if (( EULA_ACCEPTED == 1 )); then
+    return 0
+  fi
+  if (( NON_INTERACTIVE )); then
+    die "EULA not accepted; add --accept-eula in non-interactive mode."
+  fi
   local answer
   printf 'Do you accept the Minecraft EULA? %s%s%s [y/N] ' "$C_DIM" "$EULA_URL" "$C_RESET"
   IFS= read -r answer || die "Input interrupted."
@@ -848,7 +1058,7 @@ main() {
   log "File: $JAR_NAME"
   require_https "$JAR_URL"
   log_line "Downloading server: $JAR_URL"
-  curl "${CURL_HTTPS[@]}" -fL --retry 3 --progress-bar -o "$JAR_NAME" "$JAR_URL" || die "Download failed."
+  curl "${CURL_HTTPS[@]}" "${CURL_PROGRESS[@]}" -fL --retry 3 -o "$JAR_NAME" "$JAR_URL" || die "Download failed."
   [[ -s "$JAR_NAME" ]] || die "The downloaded file is empty."
 
   if [[ -n "$JAR_SHA1" ]]; then

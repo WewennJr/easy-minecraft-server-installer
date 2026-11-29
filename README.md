@@ -34,6 +34,32 @@ On Windows, use `run.bat` instead.
 
 The installer writes `install-server-<server-name>.log` in the server folder. Forge/NeoForge also create their own installer logs.
 
+## Linux command-line options
+
+Linux v1.6 supports non-interactive options for scripts and web backends:
+
+```bash
+./install-server.sh \
+  --name my-server \
+  --version 1.21.11 \
+  --modloader vanilla \
+  --memory 4 \
+  --accept-eula \
+  --yes \
+  --non-interactive
+```
+
+- `--name`, `--version`, `--modloader`, and `--memory` skip the matching prompts.
+- `--accept-eula` accepts the Minecraft EULA without prompting and is required for non-interactive installs.
+- `--yes` auto-confirms creation and allows the local JDK download.
+- `--accept-jdk` allows only the local JDK download.
+- `--non-interactive` never prompts and requires all four install options plus `--accept-eula`.
+- `--option=value` also works; aliases include `--loader` and `--ram`.
+- Non-interactive mode is automatic when stdin is not a terminal, or when all required options and `--accept-eula` are provided.
+- Run it from the directory where the server folder should be created. Non-interactive errors exit with code `1`.
+
+Run `./install-server.sh --help` for the full list. These options are Linux-only; Windows still uses the interactive batch installer.
+
 ## Requirements
 
 - **Linux:** `bash`, `curl`, `tar`, a non-root user, and HTTPS access.
