@@ -7,7 +7,7 @@
 set -euo pipefail
 
 APP_NAME="Easy Minecraft Server Installer"
-APP_VERSION="1.7"
+APP_VERSION="1.7.2"
 
 VERSIONS=(
   26.3 26.2 26.1.2 26.1.1 26.1
@@ -75,6 +75,7 @@ JAVA_MODE="system"
 JAVA_BIN="java"
 JAVA_DETAIL=""
 SYS_JAVA_MAJOR=""
+LOCAL_JAVA_MAJOR=""
 JDK_FEATURE=""
 LOCAL_JAVA_HOME=""
 LOG_FILE=""
@@ -241,10 +242,18 @@ log_line() {
 }
 
 start_logging() {
+  local append=${1:-0}
   LOG_FILE="$SERVER_DIR/install-server-$NAME.log"
-  if ! : > "$LOG_FILE" 2>/dev/null; then
-    LOG_FILE=""
-    return 1
+  if (( append )); then
+    if ! : >> "$LOG_FILE" 2>/dev/null; then
+      LOG_FILE=""
+      return 1
+    fi
+  else
+    if ! : > "$LOG_FILE" 2>/dev/null; then
+      LOG_FILE=""
+      return 1
+    fi
   fi
   local line
   for line in "${LOG_BUFFER[@]}"; do
@@ -332,6 +341,8 @@ usage() {
     '  ./install-server.sh [OPTIONS]       Create a server from arguments' \
     '  ./install-server.sh --check [OPTIONS]' \
     '                                      Validate and resolve without installing' \
+    '  ./install-server.sh --update [OPTIONS]' \
+    '                                      Update an existing server folder' \
     '  ./install-server.sh --list-versions List supported versions' \
     '  ./install-server.sh --list-loaders  List supported mod loaders' \
     '  ./install-server.sh --help          Show this help and exit' \
@@ -357,6 +368,14 @@ usage() {
     '                         and --accept-eula. Use --accept-jdk or --yes' \
     '                         if a local JDK download is needed.' \
     '' \
+    'Update options:' \
+    '  --update               Replace an existing server JAR and run script; no backup' \
+    '                         Requires --server-dir (or --name), --version, and' \
+    '                         --modloader. Forge/NeoForge run their new installer.' \
+    '                         World, configs, mods, eula.txt, and logs are preserved.' \
+    '                         Memory is read from run.sh/user_jvm_args.txt unless' \
+    '                         --memory is supplied.' \
+    '' \
     'Inspection options:' \
     '  --check, --dry-run     Resolve files, Java, target, and disk space; no install' \
     '  --resolve-only         Resolve the version/loader/JAR only; no install' \
@@ -375,15 +394,17 @@ usage() {
     '  ./install-server.sh --name my-server --version 1.21.11 \' \
     '    --modloader vanilla --memory 4 --accept-eula --yes' \
     '  ./install-server.sh --check --version 1.21.11 --modloader fabric --json' \
+    '  ./install-server.sh --update --server-dir ./my-server \' \
+    '    --version 1.21.11 --modloader neoforge --json' \
     '  ./install-server.sh --list-loaders --json' \
     '' \
     'Exit codes:' \
     '  0 success, 2 usage, 3 unsupported version/loader, 4 network,' \
-    '  5 checksum, 6 Java, 7 filesystem, 8 target exists,' \
+    '  5 checksum, 6 Java, 7 filesystem, 8 target conflict for install/update,' \
     '  130 cancelled/SIGINT, 143 SIGTERM.' \
     '' \
     'Linux requirements:' \
-    '  bash, curl, tar, a non-root user for installation, and HTTPS access.' \
+    '  bash, curl, tar, a non-root user for installation/update, and HTTPS access.' \
     '  Java 17, 21, or 25, or let the installer download a local JDK.' \
     '' \
     'Supported versions:' \
@@ -492,6 +513,13 @@ validate_mode_requirements() {
     install)
       validate_non_interactive
       ;;
+    update)
+      [[ -n "$SERVER_DIR" ]] || die "Missing --server-dir or --name for --update." 2
+      [[ -e "$SERVER_DIR" ]] || die "Update folder does not exist: $SERVER_DIR" 8
+      [[ -d "$SERVER_DIR" ]] || die "Update target is not a folder: $SERVER_DIR" 8
+      [[ -n "$VERSION" ]] || die "Missing --version for --update." 2
+      [[ -n "$LOADER" ]] || die "Missing --modloader for --update." 2
+      ;;
     check|resolve)
       [[ -n "$VERSION" ]] || die "Missing --version for --$MODE." 2
       [[ -n "$LOADER" ]] || die "Missing --modloader for --$MODE." 2
@@ -544,6 +572,10 @@ parse_args() {
         ;;
       --check|--dry-run)
         set_mode check
+        shift
+        ;;
+      --update)
+        set_mode update
         shift
         ;;
       --resolve-only)
@@ -1094,6 +1126,23 @@ detect_system_java() {
   return 0
 }
 
+detect_local_java() {
+  LOCAL_JAVA_MAJOR=""
+  [[ -n "$SERVER_DIR" ]] || return 1
+  LOCAL_JAVA_HOME="$SERVER_DIR/.jdk"
+  [[ -x "$LOCAL_JAVA_HOME/bin/java" ]] || return 1
+  local raw
+  raw=$("$LOCAL_JAVA_HOME/bin/java" -version 2>&1 | head -n1) || return 1
+  raw=${raw#*\"}
+  raw=${raw%%\"*}
+  case "$raw" in
+    1.*) LOCAL_JAVA_MAJOR=${raw#1.}; LOCAL_JAVA_MAJOR=${LOCAL_JAVA_MAJOR%%.*} ;;
+    *) LOCAL_JAVA_MAJOR=${raw%%.*} ;;
+  esac
+  [[ "$LOCAL_JAVA_MAJOR" =~ ^[0-9]+$ ]] || return 1
+  return 0
+}
+
 assess_java() {
   section "Java"
   [[ -n "$JAVA_REQUIRED" ]] || JAVA_REQUIRED=17
@@ -1102,7 +1151,18 @@ assess_java() {
   JAVA_DETAIL=""
   JDK_FEATURE=""
 
-  local have=0
+  local have=0 local_old=0
+  if detect_local_java; then
+    if (( LOCAL_JAVA_MAJOR >= JAVA_REQUIRED )); then
+      JAVA_MODE="local"
+      JAVA_BIN="$LOCAL_JAVA_HOME/bin/java"
+      JAVA_DETAIL="Java ${LOCAL_JAVA_MAJOR} (local)"
+      ok "Java ${LOCAL_JAVA_MAJOR} detected in .jdk (required: ${JAVA_REQUIRED}+)."
+      return
+    fi
+    local_old=1
+  fi
+
   if detect_system_java; then
     have=1
   fi
@@ -1115,6 +1175,8 @@ assess_java() {
 
   if (( have == 1 )); then
     warn "Java ${SYS_JAVA_MAJOR} detected, but Minecraft ${VERSION} requires Java ${JAVA_REQUIRED}+."
+  elif (( local_old )); then
+    warn "Local Java ${LOCAL_JAVA_MAJOR} is too old; Minecraft ${VERSION} requires Java ${JAVA_REQUIRED}+."
   else
     warn "Java was not found on this system."
   fi
@@ -1240,8 +1302,8 @@ json_target() {
     "$(json_bool "$TARGET_IS_DIR")"
 }
 
-json_install_success() {
-  local payload log_json
+json_server_success() {
+  local command=$1 payload log_json
   if (( ! JSON_MODE || JSON_DONE )); then
     return 0
   fi
@@ -1250,7 +1312,8 @@ json_install_success() {
   else
     log_json="null"
   fi
-  payload=$(printf '{"ok":true,"command":"install","mode":%s,"server":{"name":%s,"dir":%s,"version":%s,"loader":%s,"loader_detail":%s,"jar":%s,"jar_url":%s,"sha1":%s,"java":%s,"memory_gb":%s,"run":%s,"log":%s,"eula":%s},"warnings":%s}' \
+  payload=$(printf '{"ok":true,"command":%s,"mode":%s,"server":{"name":%s,"dir":%s,"version":%s,"loader":%s,"loader_detail":%s,"jar":%s,"jar_url":%s,"sha1":%s,"java":%s,"memory_gb":%s,"run":%s,"log":%s,"eula":%s},"warnings":%s}' \
+    "$(json_str "$command")" \
     "$(json_str "$(mode_label)")" \
     "$(json_str "$NAME")" \
     "$(json_str "$SERVER_DIR")" \
@@ -1268,6 +1331,14 @@ json_install_success() {
     "$(json_warnings)")
   JSON_DONE=1
   json_emit "$payload"
+}
+
+json_install_success() {
+  json_server_success "install"
+}
+
+json_update_success() {
+  json_server_success "update"
 }
 
 json_resolve_success() {
@@ -1441,12 +1512,12 @@ run_list_loaders() {
 }
 
 prepare_runtime() {
-  if [[ "$MODE" == "install" ]] && [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+  if [[ "$MODE" == "install" || "$MODE" == "update" ]] && [[ ${EUID:-$(id -u)} -eq 0 ]]; then
     die "Do not run this installer as root." 2
   fi
 
   need_cmd curl
-  if [[ "$MODE" == "install" ]]; then
+  if [[ "$MODE" == "install" || "$MODE" == "update" ]]; then
     need_cmd tar
   fi
 
@@ -1492,6 +1563,118 @@ run_check() {
   else
     print_check_human
   fi
+}
+
+detect_update_memory() {
+  if [[ -n "$RAM_GB" ]]; then
+    ok "Maximum memory: ${RAM_GB} GB"
+    return
+  fi
+  local value=""
+  if [[ -f "$SERVER_DIR/run.sh" ]]; then
+    value=$(grep -oE -- '-Xmx[0-9]+[Gg]' "$SERVER_DIR/run.sh" | head -n1 | tr -cd '0-9' || true)
+  fi
+  if [[ -z "$value" && -f "$SERVER_DIR/user_jvm_args.txt" ]]; then
+    value=$(grep -oE -- '^[[:space:]]*-Xmx[0-9]+[Gg]' "$SERVER_DIR/user_jvm_args.txt" | tail -n1 | tr -cd '0-9' || true)
+  fi
+  if [[ -z "$value" ]]; then
+    value=2
+    warn "Could not detect the current memory setting; using 2 GB."
+  fi
+  RAM_GB=$value
+  ok "Maximum memory: ${RAM_GB} GB"
+}
+
+download_and_verify_jar() {
+  local target=$JAR_NAME download=$JAR_NAME
+  if [[ "$MODE" == "update" ]]; then
+    download="$TMP_DIR/$JAR_NAME"
+  fi
+  section "Downloading server"
+  log "File: $JAR_NAME"
+  require_https "$JAR_URL"
+  log_line "Downloading server: $JAR_URL"
+  run_cancellable curl "${CURL_HTTPS[@]}" "${CURL_PROGRESS[@]}" -fL --retry 3 -o "$download" "$JAR_URL" \
+    || die "Download failed." 4
+  [[ -s "$download" ]] || die "The downloaded file is empty." 4
+
+  if [[ -n "$JAR_SHA1" ]]; then
+    local actual want
+    if actual=$(sha1_of "$download"); then
+      actual=$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')
+      want=$(printf '%s' "$JAR_SHA1" | tr '[:upper:]' '[:lower:]')
+      if [[ "$actual" != "$want" ]]; then
+        rm -f "$download"
+        die "Invalid SHA-1 checksum for the downloaded file." 5
+      fi
+      ok "SHA-1 checksum verified."
+    else
+      warn "No SHA-1 tool found (sha1sum, shasum, or openssl); skipping verification."
+    fi
+  fi
+
+  if [[ "$download" != "$target" ]]; then
+    mv -f -- "$download" "$target" || die "Could not replace the server JAR." 7
+  fi
+}
+
+remove_old_managed_jars() {
+  local keep=$1 f
+  for f in "$SERVER_DIR"/server.jar "$SERVER_DIR"/fabric-server-*.jar \
+    "$SERVER_DIR"/forge-*-installer.jar "$SERVER_DIR"/neoforge-*-installer.jar; do
+    [[ -e "$f" ]] || continue
+    [[ "$f" == "$keep" ]] && continue
+    rm -f -- "$f" || warn "Could not remove old server file: $f"
+  done
+}
+
+run_update() {
+  prepare_runtime
+  detect_update_memory
+  resolve_jar
+  assess_java
+  print_summary
+  update_server
+}
+
+update_server() {
+  cd "$SERVER_DIR" || die "Could not enter '$SERVER_DIR'." 7
+  if ! start_logging 1; then
+    warn "Could not append to log file in $SERVER_DIR."
+  fi
+  log_line "Updating server in: $SERVER_DIR"
+  log_line "Update target: $VERSION ($LOADER), jar=$JAR_NAME, memory=${RAM_GB}GB"
+
+  if [[ "$JAVA_MODE" == "local" && -n "$JDK_FEATURE" ]]; then
+    download_local_jdk "$JDK_FEATURE"
+  fi
+
+  download_and_verify_jar
+
+  if [[ "$LOADER" == "forge" || "$LOADER" == "neoforge" ]]; then
+    section "Installing server ($LOADER)"
+    log_line "Running $LOADER installer: $JAR_NAME"
+    run_cancellable "$JAVA_BIN" -jar "$JAR_NAME" --installServer \
+      || die "Server installation failed." 7
+    apply_forge_memory
+    wrap_forge_run_script
+    [[ -f run.sh ]] && chmod +x run.sh
+    log_line "$LOADER installation finished"
+  else
+    write_run_script
+  fi
+
+  remove_old_managed_jars "$SERVER_DIR/$JAR_NAME"
+  log_line "Server updated: $SERVER_DIR"
+  if (( ! QUIET )); then
+    printf '\n%s✔ Server updated%s in %s%s%s\n' "$C_BOLD$C_GREEN" "$C_RESET" "$C_BOLD" "$SERVER_DIR" "$C_RESET"
+    printf '  Start: %scd "%s" && ./run.sh%s\n' "$C_DIM" "$SERVER_DIR" "$C_RESET"
+    printf '  World, configs, mods, and eula.txt were preserved.\n'
+    if [[ -n "$LOG_FILE" ]]; then
+      printf '  Log: %s%s%s\n' "$C_DIM" "$LOG_FILE" "$C_RESET"
+    fi
+  fi
+  json_update_success
 }
 
 run_install() {
@@ -1633,28 +1816,7 @@ main() {
     download_local_jdk "$JDK_FEATURE"
   fi
 
-  section "Downloading server"
-  log "File: $JAR_NAME"
-  require_https "$JAR_URL"
-  log_line "Downloading server: $JAR_URL"
-  run_cancellable curl "${CURL_HTTPS[@]}" "${CURL_PROGRESS[@]}" -fL --retry 3 -o "$JAR_NAME" "$JAR_URL" \
-    || die "Download failed." 4
-  [[ -s "$JAR_NAME" ]] || die "The downloaded file is empty." 4
-
-  if [[ -n "$JAR_SHA1" ]]; then
-    local actual want
-    if actual=$(sha1_of "$JAR_NAME"); then
-      actual=$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')
-      want=$(printf '%s' "$JAR_SHA1" | tr '[:upper:]' '[:lower:]')
-      if [[ "$actual" != "$want" ]]; then
-        rm -f "$JAR_NAME"
-        die "Invalid SHA-1 checksum for the downloaded file." 5
-      fi
-      ok "SHA-1 checksum verified."
-    else
-      warn "No SHA-1 tool found (sha1sum, shasum, or openssl); skipping verification."
-    fi
-  fi
+  download_and_verify_jar
 
   if [[ "$LOADER" == "forge" || "$LOADER" == "neoforge" ]]; then
     section "Installing server ($LOADER)"
@@ -1720,5 +1882,6 @@ case "$MODE" in
   list-loaders) run_list_loaders ;;
   resolve) run_resolve ;;
   check) run_check ;;
+  update) run_update ;;
   install) run_install ;;
 esac

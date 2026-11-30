@@ -36,7 +36,7 @@ The installer writes `install-server-<server-name>.log` in the server folder. Fo
 
 ## Linux command-line options
 
-Linux v1.7 supports non-interactive installs, validation, discovery, and JSON output:
+Linux v1.7.2 supports non-interactive installs, updates, validation, discovery, and JSON output:
 
 ```bash
 ./install-server.sh \
@@ -77,13 +77,29 @@ Inspect without installing:
 - `--no-color` disables colors; the `NO_COLOR` environment variable is also honored.
 - Cancellation with Ctrl-C or SIGTERM cleans up temporary files and exits with `130` or `143`.
 
-Exit codes: `0` success, `2` usage, `3` unsupported version/loader, `4` network, `5` checksum, `6` Java, `7` filesystem, `8` target already exists, `130` cancelled/SIGINT, `143` SIGTERM.
+Update an existing server without a backup:
+
+```bash
+./install-server.sh \
+  --update \
+  --server-dir /srv/minecraft/my-server \
+  --version 1.21.11 \
+  --modloader neoforge
+```
+
+- `--update` requires an existing folder and `--version`/`--modloader`.
+- It preserves `world/`, `server.properties`, mods/plugins, `eula.txt`, and logs.
+- It replaces the managed server JAR and regenerates `run.sh`; for Forge/NeoForge it downloads and runs the new installer.
+- Memory is read from `run.sh` or `user_jvm_args.txt` unless `--memory` is supplied.
+- There is no backup and no EULA prompt during an update.
+
+Exit codes: `0` success, `2` usage, `3` unsupported version/loader, `4` network, `5` checksum, `6` Java, `7` filesystem, `8` target conflict (exists for install, missing for update), `130` cancelled/SIGINT, `143` SIGTERM.
 
 Run `./install-server.sh --help` for the full list. These options are Linux-only; Windows still uses the interactive batch installer.
 
 ## Requirements
 
-- **Linux:** `bash`, `curl`, `tar`, a non-root user for installation, and HTTPS access.
+- **Linux:** `bash`, `curl`, `tar`, a non-root user for installation/update, and HTTPS access.
 - **Windows:** Windows 10/11, `curl.exe`, and PowerShell 5.1.
 - **Java:** 17/21/25 depending on the Minecraft version. If Java is missing or too old, the installer can download a local Temurin JDK.
 
@@ -111,8 +127,8 @@ If you decline the JDK download, the installer cancels.
 
 - Downloads come from official HTTPS sources; both installers reject non-HTTPS URLs and redirects.
 - Server files are checked with SHA-1 when the source provides one.
-- No `sudo`; Linux installation refuses root and only writes to the new server folder and a temporary directory. Inspection modes only use a temporary directory.
-- Both installers ask for EULA acceptance and write `eula=true` only after acceptance.
+- No `sudo`; Linux installation and update refuse root. Installation writes to the new server folder and a temporary directory; update also rewrites the existing server files. Inspection modes only use a temporary directory.
+- Installation asks for EULA acceptance and writes `eula=true` only after acceptance; updates keep the existing `eula.txt`.
 - Forge/NeoForge installers run locally. Only use trusted mods and plugins.
 
 ## Disclaimer
