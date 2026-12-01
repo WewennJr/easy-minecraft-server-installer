@@ -34,9 +34,9 @@ On Windows, use `run.bat` instead.
 
 The installer writes `install-server-<server-name>.log` in the server folder. Forge/NeoForge also create their own installer logs.
 
-## Linux command-line options
+## Command-line options
 
-Linux v1.7.2 supports non-interactive installs, updates, validation, discovery, and JSON output:
+v1.7.2 supports non-interactive installs, updates, validation, discovery, and JSON output. Examples use Linux; replace `./install-server.sh` with `install-server.bat` on Windows:
 
 ```bash
 ./install-server.sh \
@@ -57,7 +57,7 @@ Linux v1.7.2 supports non-interactive installs, updates, validation, discovery, 
 - `--accept-jdk` allows only the local JDK download.
 - `--non-interactive` never prompts and requires all four install options plus `--accept-eula`.
 - `--option=value` also works; aliases include `--loader`, `--ram`, and `--path`.
-- Non-interactive mode is automatic when stdin is not a terminal, when `--json` is used, or when all required options and `--accept-eula` are provided.
+- Non-interactive mode is automatic when `--json` is used or when all required options and `--accept-eula` are provided. Linux also detects a non-terminal stdin.
 - Run it from the directory where the server folder should be created unless `--server-dir` is set.
 
 Inspect without installing:
@@ -89,13 +89,13 @@ Update an existing server without a backup:
 
 - `--update` requires an existing folder and `--version`/`--modloader`.
 - It preserves `world/`, `server.properties`, mods/plugins, `eula.txt`, and logs.
-- It replaces the managed server JAR and regenerates `run.sh`; for Forge/NeoForge it downloads and runs the new installer.
-- Memory is read from `run.sh` or `user_jvm_args.txt` unless `--memory` is supplied.
+- It replaces the managed server JAR and regenerates `run.sh` (Linux) or `run.bat` (Windows); for Forge/NeoForge it downloads and runs the new installer.
+- Memory is read from `run.sh` (Linux) or `run.bat` (Windows), or from `user_jvm_args.txt`, unless `--memory` is supplied.
 - There is no backup and no EULA prompt during an update.
 
 Exit codes: `0` success, `2` usage, `3` unsupported version/loader, `4` network, `5` checksum, `6` Java, `7` filesystem, `8` target conflict (exists for install, missing for update), `130` cancelled/SIGINT, `143` SIGTERM.
 
-Run `./install-server.sh --help` for the full list. These options are Linux-only; Windows still uses the interactive batch installer.
+Run `./install-server.sh --help` or `install-server.bat --help` for the full list. On Windows, use `install-server.bat` with the same options; replace `--server-dir /path` with a Windows path.
 
 ## Requirements
 
